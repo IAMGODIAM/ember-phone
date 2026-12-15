@@ -5,12 +5,12 @@ Call Ember and she answers. Ember is a Track 2 (Voice-First NPC) entry for the
 a natural phone conversation, built on Twilio Conversation Relay with the
 team's own LLM backend.
 
-**Call it: +1 305-257-8719**
+**Call it: +1 762-362-5283**
 
 ## How it works
 
 ```
-Caller dials +1 305-257-8719
+Caller dials +1 762-362-5283
   → Twilio Voice (PSTN)
   → Number Voice Configuration → TwiML App
   → POST /voice returns <ConversationRelay> TwiML
@@ -66,7 +66,7 @@ python -m pytest tests/ -q
    set `PUBLIC_HOST` to that hostname.
 3. Create a TwiML App (Console → Builder tools → TwiML host & config →
    TwiML apps) with Voice URL `https://<PUBLIC_HOST>/voice`.
-4. Point +1 305-257-8719's Voice Configuration at that TwiML App.
+4. Point +1 762-362-5283's Voice Configuration at that TwiML App.
    **Record the number's current configuration verbatim before changing it**
    (rollback is restoring it): as of 2026-12-09 it is a Webhook, HTTP POST.
 5. Set `GROQ_API_KEY` and `TWILIO_AUTH_TOKEN` in the server process
