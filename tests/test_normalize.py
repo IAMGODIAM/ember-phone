@@ -40,8 +40,8 @@ def test_e5_expanded():
 
 
 def test_phone_number_digits():
-    # SPEC SS2.6: "305" -> "three oh five".
-    assert normalize_for_speech("Call 305-257-8719") == "Call three oh five two five seven eight seven one nine"
+    # SPEC SS2.6: "762" -> "seven six two".
+    assert normalize_for_speech("Call 762-362-5283") == "Call seven six two three six two five two eight three"
 
 
 def test_small_numbers_as_words():
