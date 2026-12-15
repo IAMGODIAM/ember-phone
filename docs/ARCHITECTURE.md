@@ -7,7 +7,7 @@ architecture write-up for the Devpost submission's optional attachment.
 
 Track 2 (Voice-First NPC), Twilio Voice AI Hackathon. Persona: Ember — a
 young Black American woman in her early twenties, Miami-raised, warm, bright,
-curious. She answers a live phone call on **+1 305-257-8719** and holds a
+curious. She answers a live phone call on **+1 762-362-5283** and holds a
 natural conversation, reacting to what the caller says.
 
 ## Stack diagram
@@ -16,7 +16,7 @@ natural conversation, reacting to what the caller says.
 Caller (any phone)
   │ PSTN, inbound local $0.0085/min
   ▼
-Twilio Voice — number +1 305-257-8719
+Twilio Voice — number +1 762-362-5283
   │ Voice Configuration → TwiML App
   ▼
 POST /voice  (this server, behind a Cloudflare Tunnel)
