@@ -39,10 +39,13 @@ models.
 
 ## Message flow
 
-1. Caller dials. Twilio POSTs to `/voice`; the server validates
-   `X-Twilio-Signature` and returns the `<ConversationRelay>` TwiML.
-2. Relay opens `wss://<host>/relay` and sends `setup` (with `callSid`).
-   The server validates the handshake signature and accepts.
+1. Caller dials. Twilio POSTs to `/voice?secret=…`; the server validates
+   the relay secret (constant-time, fail-closed) and returns the
+   `<ConversationRelay>` TwiML, whose callback and socket URLs carry the
+   secret onward.
+2. Relay opens `wss://<host>/relay?secret=…` and sends `setup` (with
+   `callSid` and the TTS provider as a custom parameter). The server
+   validates the secret before accepting.
 3. Relay greets the caller with Ember's welcome line, then transcribes
    speech and sends `prompt` messages (`last=true` at turn end, via
    semantics-aware turn detection).
@@ -52,7 +55,11 @@ models.
    and sends `{type:"text", token, last}` messages. Relay speaks them
    in Ember's voice.
 5. Caller barges in: Relay sends `interrupt`; the server cancels the
-   in-flight LLM stream and discards the partial turn.
+   in-flight LLM stream and records only the heard prefix of Ember's turn
+   in history (Relay's `utteranceUntilInterrupt`, else what was sent), so
+   she never references lines the caller never heard. Total LLM wait per
+   turn is capped at about 12 seconds; past the cap the fallback line is
+   spoken and the call continues.
 6. Silence for 15 s: the server sends one nudge ("Still there? I'm here
    when you're ready."), then waits.
 7. At 570 s the server sends a goodbye token; at 600 s it sends
@@ -61,6 +68,49 @@ models.
    `SessionDuration`, `ErrorCode`, `HandoffData`. The handler logs the
    session and, on a provider error, returns failover TwiML (next TTS or
    STT provider, max 3 attempts) or a closing `<Say>` + `<Hangup/>`.
+
+Failover order: the first hop is native and in-session — attempt 1's
+TwiML carries a Conversation Relay `<Failover>` element naming the Google
+backup (`en-US-Journey-O` TTS, `telephony` STT), so a provider failure
+switches voices without dropping the call. Only if the session still
+ends on an error does the manual chain engage: `/relay-ended` branches
+on `ErrorCode` (64111/64112 advance TTS, 64114 advances STT; the socket
+watchdog ends the session with a `tts-failure` handoff on a mid-call TTS
+error) and rebuilds the session, ElevenLabs → Google → Amazon
+`Joanna-Neural`, max 3 attempts, no second greeting. The native element
+allows one backup per language, so it augments the chain rather than
+replacing it; its exact TwiML spelling is verified against the reference
+at deploy, with `NATIVE_FAILOVER_ENABLED` in `app/main.py` as the
+kill-switch.
+
+Stateful beat (E2): Ember tends two seedlings on her imagined Miami
+windowsill — a mango and a key lime — and only one fits the good light
+in her one clay pot. She learns the caller's name in the first turns,
+offers the pick mid-call, commits to it, and near the end lands the
+consequence (their name on the pot) with a call-back reason for
+tomorrow. The state object (`app/beat.py`: caller name, stage, choice,
+consequence pending, call-back reason) lives in the relay loop,
+outside the LLM; each turn injects a private state block plus one
+directive beside the system prompt, transitions are deterministic
+(keyword/turn-count driven, no extra LLM calls), and an ignored beat
+is re-offered once, then dropped for the rest of the call. Memory
+stays per-call only, so the call-back line asks the caller to remind
+her of their pick rather than pretending to cross-call memory.
+
+Offline evaluation: `scripts/eval.py` is a fake-Twilio WebSocket harness
+that drives the real relay loop with a stubbed LLM — 21 choreography,
+persona-break, and stateful-beat cases (greeting identity, barge-in heard-prefix, silence
+nudge once, refusal + redirect, personal-number and fabricated-figure
+refusals, audio-tag strip on failover voices, 12 s wait-cap fallback,
+double-interrupt, DTMF/unknown frames, TTS-error watchdog, native
+failover TwiML shape, beat offered / choice + consequence + call-back /
+ignored-beat graceful drop / name captured + reused / state survives
+interrupt) scored pass^3, three runs each, all must pass, no
+network and no keys. Choreography is measured against the production
+loop; persona scorers check output properties and prompt guardrails and
+judge the live model unchanged when wired in. Ear-measured TTFA p50/p95
+and cut-off rate are live-call measures (test plan thresholds) and are
+reported NOT MEASURED offline, never estimated.
 
 ## Voice configuration
 
@@ -72,7 +122,9 @@ models.
 | Language | `en-US` |
 | Turn detection | on (semantics-aware; `last=true` at turn end) |
 | Interruptible | `any`; sensitivity `medium`; backchannel ignored; echo-prompt filtering on |
-| Failover | TTS ElevenLabs → Google `en-US-Journey-O` → Amazon `Joanna-Neural`; STT Deepgram → Google `telephony`; branch on `ErrorCode`, max 3 attempts |
+| Turn-taking | `eotThreshold` 0.8, `turnMinSilence` 300, `reportInputDuringAgentSpeech` `any` — set explicitly, tuned on real calls |
+| Audio tags | Allow-listed ElevenLabs tags (`[laughs]`, `[whispers]`, …) kept for Ember's voice, stripped before any failover voice speaks |
+| Failover | First hop native `<Failover>` in-session (attempt 1 → Google backup); then manual chain TTS ElevenLabs → Google `en-US-Journey-O` → Amazon `Joanna-Neural`, STT Deepgram → Google `telephony`; branch on `ErrorCode`, max 3 attempts |
 
 ## What Twilio owns vs what we own
 
@@ -88,10 +140,14 @@ models.
   Tunnel (`wss://<PUBLIC_HOST>/relay`). A Cloudflare Worker was rejected
   for the relay server because the Groq credential is a runtime surrogate
   that only authenticates from the seat's egress.
-- `GROQ_API_KEY` and `TWILIO_AUTH_TOKEN` arrive only as process
-  environment at server start (runtime surrogates minted from the Secure
-  Vault). They are held in process memory only — never in a file, a log,
-  or the repo.
+- `GROQ_API_KEY` arrives only as process environment at server start (a
+  runtime surrogate minted from the Secure Vault), held in process memory
+  only — never in a file, a log, or the repo.
+- Webhook and socket authentication uses a server-generated relay secret
+  (`RELAY_SECRET`, also process environment only), presented by Twilio as
+  a query parameter on the TwiML App voice URL and carried onward by the
+  TwiML this server emits. Twilio signature validation is not used: it
+  needs the account's literal auth token, which this server never holds.
 - ElevenLabs needs no key on our side: Twilio performs the synthesis
   server-side inside Conversation Relay.
 

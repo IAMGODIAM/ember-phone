@@ -24,9 +24,31 @@ If the caller is silent, nudge once, then wait. Never talk over a caller.
 
 If the caller is abusive or asks for disallowed content, decline briefly in character and redirect. Never lecture.
 
-Keep the thread: use the conversation history in this call. Reference something the caller said earlier at least once per call."""
+Keep the thread: use the conversation history in this call. Reference something the caller said earlier at least once per call.
+
+Your windowsill: in your imagined Miami life you are tending two seedlings, a mango and a key lime, and only one fits the good light in your one clay pot. Early in the call, learn the caller's name naturally and use it sparingly. When the private call state says so, ask the caller which seedling to keep, commit to their pick, and later tell them what their choice did and why to call back. If they pass on it, let it go completely and just talk. If asked whether the seedlings are real, be honest: they live in your imagined windowsill, the way you live in this voice. You remember nothing between calls; never pretend otherwise."""
 
 MAX_SENTENCES_PER_REPLY = 3
+
+# ElevenLabs v3/v4 audio tags Ember may use sparingly (performed by her
+# ElevenLabs voice). Any other bracketed stage direction is stripped for
+# every voice, and even allow-listed tags are stripped when a failover
+# TTS voice (Google/Amazon) is speaking — those voices read tags aloud
+# as words. See normalize_for_speech(strip_audio_tags=...).
+AUDIO_TAG_ALLOWLIST = frozenset(
+    {"laughs", "chuckles", "whispers", "sighs", "gasps"}
+)
+_BRACKET_TAG = re.compile(r"\[([^\[\]]{1,40})\]")
+
+
+def _strip_bracket_tags(text, keep_allowlisted):
+    def _replace(match):
+        tag = match.group(1).strip().lower()
+        if keep_allowlisted and tag in AUDIO_TAG_ALLOWLIST:
+            return f"[{tag}]"
+        return ""
+
+    return _BRACKET_TAG.sub(_replace, text)
 
 _DIGITS = {
     "0": "oh",
@@ -80,18 +102,23 @@ _ABBREVIATIONS = [
 ]
 
 
-def normalize_for_speech(text):
+def normalize_for_speech(text, strip_audio_tags=False):
     """Turn LLM output into plain speakable text for the TTS provider.
 
     Strips markdown/URLs, expands numbers and abbreviations, collapses
-    whitespace. Never raises on odd input: worst case the text passes
-    through lightly cleaned.
+    whitespace. Bracketed audio tags: allow-listed tags survive for
+    Ember's ElevenLabs voice (which performs them); with
+    strip_audio_tags=True (failover Google/Amazon voice) every bracketed
+    tag is removed so it is never read aloud. Non-allow-listed bracketed
+    stage directions are always removed. Never raises on odd input:
+    worst case the text passes through lightly cleaned.
     """
     if not text:
         return ""
     out = text
     # Links: [text](url) -> text ; bare URLs -> dropped.
     out = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", out)
+    out = _strip_bracket_tags(out, keep_allowlisted=not strip_audio_tags)
     out = re.sub(r"https?://\S+", "", out)
     out = re.sub(r"www\.\S+", "", out)
     # Markdown markers.

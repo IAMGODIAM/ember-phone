@@ -1,5 +1,5 @@
-"""Unit tests for the Ember text normalizer, the reply policy, and the
-Twilio signature helpers. No live calls, no credentials needed.
+"""Unit tests for the Ember text normalizer, the reply policy, audio-tag
+handling, and the failover chain. No live calls, no credentials needed.
 Run: python -m pytest tests/ -q
 """
 
@@ -14,10 +14,6 @@ from app.ember import (  # noqa: E402
     split_sentences,
 )
 from app.main import failover_config  # noqa: E402
-from app.twilio_signing import (  # noqa: E402
-    compute_signature,
-    validate_signature,
-)
 
 
 def test_markdown_stripped():
@@ -64,18 +60,6 @@ def test_split_and_limit_sentences():
     assert limit_sentences(text, 3) == "One. Two! Three?"
 
 
-def test_signature_round_trip_and_tamper():
-    token = "test-auth-token"
-    url = "https://ember.example.com/voice?attempt=1"
-    params = {"CallSid": "CA123", "From": "+13051234567"}
-    sig = compute_signature(token, url, params)
-    assert validate_signature(token, url, params, sig) is True
-    assert validate_signature(token, url, {"CallSid": "CA999"}, sig) is False
-    assert validate_signature(token, url, params, "bogus") is False
-    assert validate_signature("", url, params, sig) is False
-    assert validate_signature(token, url, params, "") is False
-
-
 def test_failover_tts_error_advances_tts():
     nxt = failover_config(1, "Deepgram", "ElevenLabs", 64111, {})
     assert nxt["tts_provider"] == "Google"
@@ -102,3 +86,24 @@ def test_failover_exhausted_returns_none():
     assert failover_config(3, "Deepgram", "ElevenLabs", 64111, {}) is None
     assert failover_config(2, "Google", "Amazon", 64111, {}) is None
     assert failover_config(2, "Google", "ElevenLabs", 64114, {}) is None
+
+
+def test_audio_tags_kept_for_elevenlabs_voice():
+    # Allow-listed tags survive for Ember's v4 voice, which performs them.
+    assert normalize_for_speech("[laughs] Hey, it's Ember.") == "[laughs] Hey, it's Ember."
+    assert normalize_for_speech("Well [whispers] listen close.") == "Well [whispers] listen close."
+
+
+def test_audio_tags_stripped_for_failover_voice():
+    # Google/Amazon failover voices read tags aloud; strip every tag.
+    assert normalize_for_speech(
+        "[laughs] Hey, it's Ember.", strip_audio_tags=True
+    ) == "Hey, it's Ember."
+    assert normalize_for_speech(
+        "Well [whispers] listen [sighs] close.", strip_audio_tags=True
+    ) == "Well listen close."
+
+
+def test_non_allowlisted_stage_directions_always_stripped():
+    assert normalize_for_speech("[applause] Hey.") == "Hey."
+    assert normalize_for_speech("[dramatic pause] Hey.", strip_audio_tags=True) == "Hey."

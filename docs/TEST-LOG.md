@@ -8,7 +8,7 @@ Fill one row per call. No transcripts of judges; session summaries only.
 |---|---|---|---|
 | P0 `GET /health` → `{"ok": true}`, 200, <500 ms | | | |
 | P1 `POST /voice` returns TwiML with the Ember voice string | | | |
-| P2 unsigned WebSocket handshake rejected | | | |
+| P2 WebSocket handshake without relay secret rejected | | | |
 | P3 Groq probe: streamed completion, first token <2 s | | | |
 | P4 unit tests pass (`pytest tests/ -q`) | | | |
 
