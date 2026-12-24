@@ -157,3 +157,31 @@ $0.0785 per call minute Twilio-side ($0.07 Relay + $0.0085 inbound),
 drawn from the existing $119.05 account balance (~1,516 minutes).
 Groq, ElevenLabs, hosting, repo, and video are all $0. No top-up, no new
 subscription, no new spend anywhere in the stack.
+
+## Addendum 2026-12-24 — Worker, Media Streams, memory, Jarvis
+
+The Python server above is the behavior contract; the live judged path is
+the Cloudflare Worker in `worker/worker.js` (Durable Objects `RelayCall`
+and `StreamCall`, KV for secrets/memory/feeds). Since the Dec 17 sync:
+
+- **Media Streams exact voice (live 2026-12-17, ear-verified):**
+  `<Connect><Stream>` mulaw 8 kHz ↔ Worker ↔ Deepgram streaming STT +
+  ElevenLabs stream-input TTS on the team's own key, Ember's exact
+  commissioned voice. Conversation Relay (catalog voice → Google →
+  Amazon, native `<Failover>` first hop) is the failover lane.
+- **Brain flip (2026-12-17):** `qwen/qwen3.8-27b` primary,
+  `openai/gpt-oss-120b` fallback, measured on Worker egress
+  (first-token median 86 ms, N=5 probe; live TTFA NOT MEASURED).
+- **Consent-first memory:** Tier 0 strangers, no memory. Tier 1 =
+  caller-ID salted-hash match + spoken passphrase, then explicit spoken
+  consent before any write; audit ("what do you remember?") and forget
+  commands in code; fact TTL 180 d, claim TTL 30 d; uniform deflection
+  for wrong passphrase / unknown caller / missing fact.
+- **Jarvis tool registry:** deterministic code routing, Tier 1 only,
+  read/draft tools only (time, weather, fleet/dispatch status, mail
+  counts, digest, calendar, scheduling drafts); send/spend/publish/
+  disclose absent from the registry.
+- **Callback beat fix (2026-12-24):** "it's <Name>" capture repaired;
+  mango/lime/citrus/seedling excluded from name capture. Simulated
+  callback 8/8 × 3 runs; Worker suite 51/51; Python beat suite 13/13.
+  Live-call completion and T2–T5 remain NOT MEASURED.

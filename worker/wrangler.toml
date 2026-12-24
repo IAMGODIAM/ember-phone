@@ -1,0 +1,36 @@
+# Ember phone Worker — deployed via Cloudflare connector 2026-12-17.
+# This file is the continuity record; deploy was API multipart upload,
+# not wrangler. Re-deploy: PUT /accounts/{id}/workers/scripts/ember-phone
+# with metadata below (see ../FINDINGS.md).
+name = "ember-phone"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[kv_namespaces]]
+binding = "EMBER_SECRETS"
+id = "<your-kv-namespace-id>" # redacted in public copy
+
+[[durable_objects.bindings]]
+name = "RELAY_CALL"
+class_name = "RelayCall"
+
+[[durable_objects.bindings]]
+name = "STREAM_CALL"
+class_name = "StreamCall"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayCall"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["StreamCall"]
+
+# Custom domain: ember.e5enclave.com (workers/domains API, cert issued)
+# BOOTSTRAP_NONCE var was set at deploy and is inert after bootstrap.
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+# redact_query_string=true set via API 2026-12-17 (secret-bearing URLs
+# must never land in Workers Logs); include in deploy metadata.

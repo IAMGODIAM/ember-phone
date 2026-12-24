@@ -69,6 +69,7 @@ _NAME_PATTERNS = [
     re.compile(r"\bcall me\s+([A-Za-z][A-Za-z'’-]{1,19})\b", re.I),
     re.compile(r"\bthis is\s+([A-Za-z][A-Za-z'’-]{1,19})\b", re.I),
     re.compile(r"\bi(?:'m| am)\s+([A-Za-z][A-Za-z'’-]{1,19})\b", re.I),
+    re.compile(r"\bit(?:'s| is)\s+([A-Za-z][A-Za-z'’-]{1,19})\b", re.I),
 ]
 # Words that follow "I'm ..." without being a name.
 _NOT_A_NAME = frozenset({
@@ -80,6 +81,7 @@ _NOT_A_NAME = frozenset({
     "thinking", "hoping", "feeling", "doing", "great", "alright",
     "yes", "no", "yeah", "hey", "hi", "hello", "thanks", "thank",
     "well", "um", "uh", "hmm", "wow", "cool", "nice", "right",
+    "mango", "lime", "citrus", "seedling", "seedlings",
 })
 
 _CHOICE_PATTERNS = [
