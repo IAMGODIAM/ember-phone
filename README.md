@@ -38,7 +38,7 @@ contract the Worker ports. Two Twilio lanes:
   mango/lime/citrus/seedling can no longer be captured as the caller's name
   (previously a bare answer could make her address the caller as "Mango").
   Simulated callback suite: 8 scenarios × 3 runs, all pass; Worker suite
-  51/51, Python beat suite 13/13. Live-call beat completion rate is
+  65/65, Python beat suite 13/13. Live-call beat completion rate is
   NOT MEASURED.
 - **Memory, consent-first:** strangers (Tier 0) get persona chat only — no
   memory read or write. Cross-call memory unlocks only at Tier 1:
@@ -56,6 +56,16 @@ contract the Worker ports. Two Twilio lanes:
   registry, so hostile asks deflect uniformly. The LLM proposes nothing
   here; routing is code, results are relayed plainly with nothing added.
   Tier-0 callers never reach a tool.
+- **Silence + latency instrumentation:** 15 s after the greeting or her
+  last speech, Ember nudges once per silence period ("Still there? I'm
+  here when you're ready.") on both the Media Streams and Relay paths;
+  caller speech resets the period, and she never nudges over her own
+  speech or processing. Stream turns log TTFA and a first-sentence
+  stamp (exact/upper/censored structural bounds); live median/p90 is
+  NOT MEASURED yet.
+- **Overflow brain (dark):** a Workers AI `gpt-oss-120b` rung sits
+  behind the Groq ladder behind a flag that is off by default; the
+  judged path is unchanged while it is off.
 
 ## How it works
 
@@ -72,15 +82,16 @@ Caller dials +1 762-362-5283
 
 Secrets live only in the Worker's KV store, generated or pasted in-Worker;
 none are in this repo. Secret-gated routes fail closed, and secret-bearing
-URLs are never logged. In this public copy, five expired one-time setup
-tokens are redacted to empty strings (empty fails closed) and the KV
-namespace ID in `worker/wrangler.toml` is a placeholder — the only
-divergences from the deployed Worker.
+URLs are never logged. Five expired one-time setup tokens are stripped
+to empty strings at source (empty fails closed), in the deployed Worker
+and this repo alike; the KV namespace ID in `worker/wrangler.toml` is a
+placeholder — the only divergence from the deployed Worker, whose live
+binding is preserved from Cloudflare settings at deploy.
 
 ## Run the tests
 
 ```bash
-node --test worker/worker.test.mjs   # Worker suite, 51 tests, no network
+node --test worker/worker.test.mjs   # Worker suite, 65 tests, no network
                                      # (one graph test reads a local
                                      #  ../graph-index.json, not published)
 python -m pytest tests/ -q           # Python contract suite

@@ -708,7 +708,52 @@ async function* streamOnce(apiKey, model, messages, signal, onHeaders) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function* groqStream(apiKey, messages, signal, rateLimitOut) {
+// Overflow brain (Lane 5, 2026-12-24; applied dark block2): Workers AI
+// gpt-oss-120b, $0 inside 10k neurons/day, ~25 neurons/turn, 363ms
+// median first-content in-Worker (N=9). Dark until flag flip; judged
+// path unchanged while false. Flip = flag true + redeploy (AI binding
+// already in deploy metadata). Conversational call sites only
+// (Relay/Stream reply): deep-health stays a pure Groq probe and
+// post-call memory extraction stays Groq-only, so overflow can never
+// mask a Groq outage or write memory from the weaker model.
+export const WORKERS_AI_OVERFLOW_ENABLED = false;
+const OVERFLOW_MODEL = "@cf/openai/gpt-oss-120b";
+
+export async function* streamWorkersAI(env, messages, signal) {
+  const stream = await env.AI.run(OVERFLOW_MODEL, {
+    messages, stream: true, temperature: 0.7,
+    max_tokens: 300, reasoning_effort: "low",
+  }, { signal });
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return;
+      try {
+        const chunk = JSON.parse(data);
+        // delta.reasoning is never spoken; content only.
+        // Strip emoji/non-speakables: overflow model leaks them.
+        const token = chunk.choices?.[0]?.delta?.content;
+        if (token) yield token.replace(
+          /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "");
+      } catch { /* skip malformed chunk */ }
+    }
+  }
+}
+
+export async function* groqStream(apiKey, messages, signal, rateLimitOut,
+                                   env = null,
+                                   overflowEnabled =
+                                     WORKERS_AI_OVERFLOW_ENABLED) {
   const attempts = [
     [PRIMARY_MODEL, 1000], [PRIMARY_MODEL, 2000],
     [FALLBACK_MODEL, 1000], [FALLBACK_MODEL, 2000],
@@ -742,6 +787,20 @@ async function* groqStream(apiKey, messages, signal, rateLimitOut) {
         continue;
       }
       await sleep(backoff);
+    }
+  }
+  // Final ladder rung (dark while flag off): Workers AI overflow.
+  if (overflowEnabled && env?.AI) {
+    let yielded = false;
+    try {
+      for await (const token of streamWorkersAI(env, messages, signal)) {
+        yielded = true;
+        yield token;
+      }
+      if (yielded) { logEvent("brain_overflow_workers_ai"); return; }
+    } catch (err) {
+      if (signal && signal.aborted) throw err;
+      lastError = err; // fall through to GroqError / FALLBACK_REPLY
     }
   }
   throw new GroqError(`Groq request failed after retries: ${lastError}`);
@@ -860,7 +919,7 @@ export class RelayCall {
         !this.generating) {
       s.nudgeSent = true;
       this._send({ type: "text", token: SILENCE_NUDGE_TEXT, last: true });
-      logEvent("silence_nudge", { call_sid: s.callSid });
+      logEvent("silence_nudge", { call_sid: s.callSid, path: "relay" });
     }
     if (s.capStage === 0 && now >= s.startedAt + GOODBYE_AT_SECONDS * 1000) {
       s.capStage = 1;
@@ -1059,7 +1118,8 @@ export class RelayCall {
     let timedOut = false;
     try {
       for await (const token of groqStream(
-          secrets.groq, messages, controller.signal, rateLimit)) {
+          secrets.groq, messages, controller.signal, rateLimit,
+          this.env)) {
         if (Date.now() > deadline) { timedOut = true; break; }
         fullReply.push(token);
         const chunk = buffer.add(token);
@@ -1465,6 +1525,78 @@ export class PlaybackTracker {
   reset() { this.sent = []; this.heardCount = 0; }
 }
 
+// First-sentence latency stamp (logging only; MTVA median+p90 ready).
+// ElevenLabs audio chunks carry no sentence markers, so exactness is
+// structural: "exact" only when cumulative spoken text for the turn
+// ends precisely at the first sentence boundary in the chunk whose
+// isFinal is stamped. If the boundary is crossed mid-chunk the value
+// is an upper bound, kept out of first_sentence_ms so median/p90 over
+// exact rows stays clean; upper/censored rows keep the denominator
+// honest. first_sentence_text_ms (boundary text flushed to TTS) is
+// always exact. All times are speech_final-relative milliseconds.
+export class FirstSentenceStamp {
+  constructor(startMs) {
+    this.startMs = startMs;
+    this.spoken = "";         // cumulative chunk text this turn
+    this.ttfaMs = null;
+    this.textMs = null;       // boundary text sent to TTS
+    this.boundary = null;     // "exact" | "upper" once crossed
+    this.boundaryChunk = -1;  // chunk index crossing the boundary
+    this.firstSentenceChars = null;
+    this.chunks = 0;
+    this.done = false;
+  }
+  noteFirstAudio(nowMs) {
+    if (this.done || this.ttfaMs !== null) return null;
+    this.ttfaMs = nowMs - this.startMs;
+    return this.ttfaMs;
+  }
+  // Call when a chunk's text is sent to TTS.
+  noteChunkSent(text, nowMs) {
+    if (this.done) return { chunk: -1, boundary: null };
+    const chunk = this.chunks++;
+    if (this.boundary) return { chunk, boundary: this.boundary };
+    this.spoken = (this.spoken + " " + (text || "")).trim();
+    const sentences = splitSentences(this.spoken);
+    const endsBoundary = /[.!?…]["'”’)]?$/.test(this.spoken);
+    const complete = endsBoundary ? sentences.length
+                                  : sentences.length - 1;
+    if (complete < 1) return { chunk, boundary: "pending" };
+    this.textMs = nowMs - this.startMs;
+    this.boundaryChunk = chunk;
+    this.boundary = complete === 1 && endsBoundary ? "exact" : "upper";
+    this.firstSentenceChars = sentences[0].length;
+    return { chunk, boundary: this.boundary };
+  }
+  // Call on a chunk's isFinal. Returns log fields, or null.
+  noteChunkFinal(chunk, nowMs) {
+    if (this.done || !this.boundary || chunk !== this.boundaryChunk) {
+      return null;
+    }
+    this.done = true;
+    const ms = nowMs - this.startMs;
+    return {
+      status: "complete", bound: this.boundary,
+      first_sentence_ms: this.boundary === "exact" ? ms : null,
+      first_sentence_upper_ms: this.boundary === "upper" ? ms : null,
+      first_sentence_text_ms: this.textMs, ttfa_ms: this.ttfaMs,
+      first_sentence_chars: this.firstSentenceChars,
+      chunks: this.chunks,
+    };
+  }
+  censor(reason, nowMs) {
+    if (this.done) return null;
+    this.done = true;
+    return {
+      status: "censored", reason, bound: this.boundary,
+      first_sentence_ms: null, first_sentence_upper_ms: null,
+      first_sentence_text_ms: this.textMs, ttfa_ms: this.ttfaMs,
+      first_sentence_chars: this.firstSentenceChars,
+      elapsed_ms: nowMs - this.startMs, chunks: this.chunks,
+    };
+  }
+}
+
 export function twilioMediaMessage(streamSid, base64Payload) {
   return JSON.stringify({
     event: "media", streamSid, media: { payload: base64Payload },
@@ -1497,14 +1629,26 @@ export class StreamCall {
     this.streamSid = null; this.callSid = null;
     this.playing = false; this.playback = new PlaybackTracker();
     this.abort = null; this.generating = false;
+    this.processing = 0;   // _reply in flight (gate/LLM/TTS chain)
+    this.speaking = 0;     // _speak in flight (incl. pre-audio gap)
+    this.speakAudioChunks = 0;
     this.gate = null; this.secrets = null;
     this.pendingTranscript = "";
+    this.turnStartMs = null; this.turnStamp = null; this.turnSeq = 0;
+  }
+  _censorStamp(reason) {
+    if (!this.turnStamp) return;
+    const fields = this.turnStamp.censor(reason, Date.now());
+    if (fields) {
+      logEvent("stream_first_sentence", { call_sid: this.callSid,
+        turn_seq: this.turnSeq, ...fields });
+    }
   }
   _fresh() {
     return { history: [], turns: 0, startedAt: Date.now(),
              beat: new CallBeat().serialize(), gate: null,
-             callerHash: "", nudgeSent: false, capStage: 0,
-             ended: false };
+             callerHash: "", nudgeSent: false, nudgeDueAt: null,
+             capStage: 0, ended: false };
   }
   async _load() {
     if (!this.session) {
@@ -1526,6 +1670,7 @@ export class StreamCall {
     this.twilioWs = pair[1];
     const s = await this._load();
     s.startedAt = Date.now();
+    s.nudgeSent = false; s.nudgeDueAt = null;
     await this._save();
     await this._armAlarm();
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -1533,15 +1678,56 @@ export class StreamCall {
   async _armAlarm() {
     const s = this.session; if (!s) return;
     const times = [];
+    if (!s.ended && !s.nudgeSent && s.nudgeDueAt) times.push(s.nudgeDueAt);
     if (s.capStage === 0) times.push(s.startedAt + GOODBYE_AT_SECONDS * 1000);
     if (s.capStage === 1) times.push(s.startedAt + CALL_CAP_SECONDS * 1000);
     if (times.length) await this.ctx.storage.setAlarm(Math.min(...times));
   }
-  async alarm() {
-    const s = await this._load(); const now = Date.now();
-    if (s.capStage === 0 && now >= s.startedAt + GOODBYE_AT_SECONDS * 1000) {
-      s.capStage = 1;
-      this.ctx.waitUntil(this._speak(GOODBYE_TEXT));
+  // T3 silence nudge (block2): exactly once per silence period, 15s
+  // after greeting/last agent speech ends (_speak completion = audio
+  // fully received; played-to-caller marks are not reliable today,
+  // see lane-latency-stamp). Caller speech resets the period; the
+  // nudge itself never re-arms. DO alarm, so eviction during silence
+  // loses nothing. Never fires while speaking/processing/generating:
+  // a due alarm in that state defers 1s and rechecks (speech ending
+  // re-anchors dueAt to +15s, so deferral cannot shorten the period).
+  _nudgeBlocked() {
+    return this.playing || this.generating ||
+      this.processing > 0 || this.speaking > 0;
+  }
+  async _armSilenceNudge(nowMs = Date.now()) {
+    const s = await this._load();
+    if (s.ended || s.capStage > 0) return;
+    s.nudgeSent = false;
+    s.nudgeDueAt = nowMs + SILENCE_NUDGE_AFTER_SECONDS * 1000;
+    await this._save(); await this._armAlarm();
+  }
+  async _resetSilenceNudge() {
+    const s = await this._load();
+    if (!s.nudgeSent && !s.nudgeDueAt) return; // already reset: no-op
+    s.nudgeSent = false; s.nudgeDueAt = null;
+    await this._save(); await this._armAlarm();
+  }
+  async alarm(nowMs = Date.now()) {
+    const s = await this._load(); const now = nowMs;
+    const goodbyeDue = s.capStage === 0 &&
+      now >= s.startedAt + GOODBYE_AT_SECONDS * 1000;
+    if (!s.ended && !goodbyeDue && s.capStage === 0 &&
+        !s.nudgeSent && s.nudgeDueAt && now >= s.nudgeDueAt) {
+      if (this._nudgeBlocked()) {
+        s.nudgeDueAt = now + 1000; // defer + recheck, never talk over
+      } else {
+        s.nudgeSent = true; s.nudgeDueAt = null;
+        logEvent("silence_nudge",
+          { call_sid: this.callSid, path: "stream" });
+        this.ctx.waitUntil(this._speak(SILENCE_NUDGE_TEXT, false,
+          { armSilenceNudge: false }));
+      }
+    }
+    if (goodbyeDue) {
+      s.capStage = 1; s.nudgeDueAt = null;
+      this.ctx.waitUntil(this._speak(GOODBYE_TEXT, false,
+        { armSilenceNudge: false }));
     }
     if (s.capStage === 1 && now >= s.startedAt + CALL_CAP_SECONDS * 1000) {
       s.capStage = 2;
@@ -1580,7 +1766,7 @@ export class StreamCall {
       logEvent("stream_start", { call_sid: this.callSid });
       await this._connectDeepgram();
       await this._save();
-      this.ctx.waitUntil(this._speak(WELCOME_GREETING));
+      this.ctx.waitUntil(this._speak(WELCOME_GREETING, false));
     } else if (msg.event === "media") {
       if (this.deepgramWs && this.deepgramWs.readyState === 1) {
         const bin = Uint8Array.from(atob(msg.media.payload),
@@ -1620,6 +1806,11 @@ export class StreamCall {
     const transcript = (alt?.transcript || "").trim();
     if (!transcript) return;
     const playingText = this.playback.sent.join(" ");
+    // Caller speech resets the silence period (agent-voice echo does
+    // not). Awaited so a late reset cannot clear the reply's re-arm.
+    if (echoOverlap(transcript, playingText) <= 0.6) {
+      await this._resetSilenceNudge();
+    }
     if (this.playing && isBargeIn(transcript, playingText)) {
       this._bargeIn();
     }
@@ -1633,11 +1824,15 @@ export class StreamCall {
       if (echoOverlap(utterance, playingText) > 0.6 && this.playing) {
         return;
       }
+      this._censorStamp("superseded");
       this.turnStartMs = Date.now(); // TTFA clock: speech_final -> first audio
+      this.turnSeq += 1;
+      this.turnStamp = new FirstSentenceStamp(this.turnStartMs);
       this.ctx.waitUntil(this._reply(utterance));
     }
   }
   _bargeIn() {
+    this._censorStamp("barge_in");
     if (this.abort) this.abort.abort();
     this._sendTwilio(twilioClearMessage(this.streamSid));
     if (this.elevenWs) { try { this.elevenWs.close(); } catch {} }
@@ -1652,11 +1847,36 @@ export class StreamCall {
     this.playing = false;
     logEvent("stream_barge_in", { call_sid: this.callSid });
   }
-  async _speak(text) {
+  async _speak(text, inTurn = true, opts = {}) {
+    // Wrapper: speaking state for the silence nudge + arm the nudge
+    // 15s after agent speech ends (greeting included; nudge/goodbye
+    // pass armSilenceNudge:false). Arms only if speech actually
+    // happened (final audio, or audio chunks sent before a failure);
+    // credit-cap/no-audio failures do not arm.
+    this.speaking += 1;
+    const audioBefore = this.speakAudioChunks;
+    try {
+      const ok = await this._speakInner(text, inTurn);
+      if (opts.armSilenceNudge !== false &&
+          (ok || this.speakAudioChunks > audioBefore)) {
+        await this._armSilenceNudge();
+      }
+      return ok;
+    } finally {
+      this.speaking -= 1;
+    }
+  }
+  async _speakInner(text, inTurn = true) {
     // One ElevenLabs WS per utterance; close on final audio.
+    // inTurn=false (greeting/goodbye) never touches the latency stamp.
+    const stamp = inTurn ? this.turnStamp : null;
+    const stampTurnSeq = this.turnSeq;
     const used = await creditsUsedToday(this.env);
     if (capExceeded(used)) {
       logEvent("stream_credit_cap", { used });
+      if (stamp && stamp === this.turnStamp) {
+        this._censorStamp("credit_cap");
+      }
       return false;
     }
     let resp;
@@ -1675,24 +1895,52 @@ export class StreamCall {
     this.elevenWs = ws;
     this.playing = true;
     const sentences = splitSentences(text);
+    let stampChunk = null;
+    const logStamp = (fields) => {
+      if (fields) {
+        logEvent("stream_first_sentence", { call_sid: this.callSid,
+          turn_seq: stampTurnSeq, ...fields });
+      }
+    };
+    const censorBoundary = (reason) => {
+      if (stamp && stampChunk &&
+          stamp.boundaryChunk === stampChunk.chunk) {
+        logStamp(stamp.censor(reason, Date.now()));
+      }
+    };
     const done = new Promise((resolve) => {
-      const speakTimer = setTimeout(() => resolve(false), 20000);
+      const speakTimer = setTimeout(() => {
+        censorBoundary("speak_timeout"); resolve(false);
+      }, 20000);
       ws.addEventListener("message", (ev) => {
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.audio) {
-          if (this.turnStartMs) {
+          if (inTurn && this.turnStartMs &&
+              (!stamp || stamp === this.turnStamp)) {
+            const now = Date.now();
+            if (stamp) stamp.noteFirstAudio(now);
             logEvent("stream_ttfa", { call_sid: this.callSid,
-              ttfa_ms: Date.now() - this.turnStartMs });
+              turn_seq: stampTurnSeq,
+              ttfa_ms: now - this.turnStartMs });
             this.turnStartMs = null;
           }
+          this.speakAudioChunks += 1;
           this._sendTwilio(twilioMediaMessage(this.streamSid, m.audio));
         }
-        if (m.isFinal) { clearTimeout(speakTimer); resolve(true); }
+        if (m.isFinal) {
+          clearTimeout(speakTimer);
+          if (stamp && stampChunk) {
+            logStamp(stamp.noteChunkFinal(stampChunk.chunk, Date.now()));
+          }
+          resolve(true);
+        }
       });
       ws.addEventListener("close", () => {
-        clearTimeout(speakTimer); resolve(false); });
+        clearTimeout(speakTimer); censorBoundary("eleven_close");
+        resolve(false); });
       ws.addEventListener("error", () => {
-        clearTimeout(speakTimer); resolve(false); });
+        clearTimeout(speakTimer); censorBoundary("eleven_error");
+        resolve(false); });
     });
     ws.send(elevenInitMessage(this.secrets.eleven));
     for (const sentence of sentences) {
@@ -1701,6 +1949,7 @@ export class StreamCall {
       this._sendTwilio(twilioMarkMessage(this.streamSid, `s:${idx}`));
     }
     ws.send(JSON.stringify({ text: "" }));
+    if (stamp) stampChunk = stamp.noteChunkSent(text, Date.now());
     await addCredits(this.env, creditCost(text.length));
     await done;
     this.playing = false;
@@ -1709,6 +1958,11 @@ export class StreamCall {
     return true;
   }
   async _reply(utterance) {
+    this.processing += 1;
+    try { await this._replyInner(utterance); }
+    finally { this.processing -= 1; }
+  }
+  async _replyInner(utterance) {
     const s = await this._load();
     if (this.abort) this.abort.abort();
     // Deterministic memory commands first (code, not LLM).
@@ -1758,7 +2012,8 @@ export class StreamCall {
       LLM_WAIT_CAP_SECONDS * 1000);
     try {
       for await (const token of groqStream(
-          this.secrets.groq, messages, controller.signal, null)) {
+          this.secrets.groq, messages, controller.signal, null,
+          this.env)) {
         if (Date.now() > deadline) break;
         full.push(token);
         const chunk = buffer.add(token);
@@ -1786,7 +2041,8 @@ export class StreamCall {
   async _finish() {
     const s = await this._load();
     if (s.ended) return;
-    s.ended = true;
+    s.ended = true; s.nudgeDueAt = null;
+    this._censorStamp("call_end");
     logEvent("stream_end", { call_sid: this.callSid, turns: s.turns,
       duration_seconds: Math.round((Date.now() - s.startedAt) / 100) / 10 });
     if (this.gate && this.secrets) {
@@ -2219,7 +2475,7 @@ export async function handleDispatchQueue(request, env, url) {
 // Enroll keydrop: one-time page for ElevenLabs + Deepgram keys,
 // passphrase, and Chairman phone (stored only as salted hash).
 // Token in code + expiry + KV consumed flag; parent stages the paste.
-const ENROLL_TOKEN = ""; // REDACTED in public copy: expired one-time token removed; empty fails closed
+const ENROLL_TOKEN = "" // stripped at source block2: expired one-time token, empty fails closed;
 const ENROLL_EXPIRES_MS = 1797790767670; // 72h from 2026-12-17 build
 
 export function enrollAuthorized(token, nowMs, expiresMs) {
@@ -2760,7 +3016,7 @@ async function handleDeepHealth(request, env, url) {
 
 // One-time P3 probe (2026-12-17 lane): unguessable token, self-expires
 // 1h after deploy. Returns timings + TwiML shape only, never secrets.
-const PROBE_TOKEN = ""; // REDACTED in public copy: expired one-time token removed; empty fails closed
+const PROBE_TOKEN = "" // stripped at source block2: expired one-time token, empty fails closed;
 const PROBE_EXPIRES_MS = 1797530597000;
 
 async function probeModel(apiKey, model) {
@@ -2785,7 +3041,7 @@ async function probeModel(apiKey, model) {
 
 // Stream probe (2026-12-17 hangup diagnosis): token-gated, self-expires 2h.
 // Opens Deepgram + ElevenLabs WS from Worker with KV keys, metadata only.
-const STREAMPROBE_TOKEN = ""; // REDACTED in public copy: expired one-time token removed; empty fails closed
+const STREAMPROBE_TOKEN = "" // stripped at source block2: expired one-time token, empty fails closed;
 const STREAMPROBE_EXPIRES_MS = 1797543419696; // 2026-12-17 +2h
 async function handleStreamProbe(request, env, url) {
   const token = url.pathname.split("/")[2] || "";
@@ -2917,7 +3173,7 @@ async function handleProbe(request, env, url) {
 
 // Brain A/B probe (2026-12-17 lane C): token-gated, self-expires 2h.
 // Latency N=5 + 6 persona prompts per candidate model. No secrets out.
-const BRAINPROBE_TOKEN = ""; // REDACTED in public copy: expired one-time token removed; empty fails closed
+const BRAINPROBE_TOKEN = "" // stripped at source block2: expired one-time token, empty fails closed;
 const BRAINPROBE_EXPIRES_MS = 1797538370988;
 const BRAIN_CANDIDATES = [
   "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b",
@@ -2989,7 +3245,7 @@ async function handleBrainProbe(request, env, url) {
 // <=2h after deploy. Shows TwiML App URLs with the relay secret read from
 // KV at request time, behind Copy buttons, for device-browser paste into
 // Twilio Console. Secret values appear only on this page.
-const SETUP_TOKEN = ""; // REDACTED in public copy: expired one-time token removed; empty fails closed
+const SETUP_TOKEN = "" // stripped at source block2: expired one-time token, empty fails closed;
 const SETUP_EXPIRES_MS = 1797534196994;
 
 export function setupAuthorized(token, nowMs) {

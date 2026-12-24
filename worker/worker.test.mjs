@@ -5,6 +5,9 @@ import {
   normalizeForSpeech, limitSentences, relayTwiml, failoverConfig,
   nativeFailoverBackup, validateRelaySecret, CallBeat, extractName,
   TokenBuffer, joinChunk, setupPageHtml, setupAuthorized,
+  groqStream, streamWorkersAI,
+  WORKERS_AI_OVERFLOW_ENABLED,
+  FirstSentenceStamp,
   TTS_CHAIN, ELEVENLABS_PRIMARY_ENABLED,
 } from "./worker.js";
 
@@ -593,12 +596,13 @@ import { StreamCall } from "./worker.js";
 
 function fakeStreamCall() {
   const store = new Map();
+  const alarms = [];
   const ctx = {
     storage: {
       get: async (k) => store.get(k),
       put: async (k, v) => store.set(k, v),
       deleteAll: async () => store.clear(),
-      setAlarm: async () => {},
+      setAlarm: async (t) => { alarms.push(t); },
     },
     acceptWebSocket: () => {},
     waitUntil: (p) => { ctx.pending.push(Promise.resolve(p).catch(() => {})); },
@@ -612,7 +616,7 @@ function fakeStreamCall() {
   const call = new StreamCall(ctx, env);
   const sent = [];
   call.twilioWs = { send: (m) => sent.push(JSON.parse(m)), close: () => {} };
-  return { call, ctx, sent };
+  return { call, ctx, sent, alarms };
 }
 
 test("harness: start/media/mark/stop lifecycle", async () => {
@@ -652,4 +656,272 @@ test("harness: provider fetch failure does not throw", async () => {
     assert.equal(call.deepgramWs, null);
     assert.equal(await call._speak("Hello."), false);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("first-sentence stamp: exact single-sentence chunk", () => {
+  const s = new FirstSentenceStamp(1000);
+  assert.equal(s.noteFirstAudio(1400), 400);
+  assert.equal(s.noteFirstAudio(1500), null); // ttfa once
+  const c = s.noteChunkSent("Hello there, friend.", 1300);
+  assert.equal(c.boundary, "exact");
+  const f = s.noteChunkFinal(c.chunk, 2100);
+  assert.equal(f.status, "complete");
+  assert.equal(f.bound, "exact");
+  assert.equal(f.first_sentence_ms, 1100);
+  assert.equal(f.first_sentence_upper_ms, null);
+  assert.equal(f.first_sentence_text_ms, 300);
+  assert.equal(f.ttfa_ms, 400);
+  assert.equal(f.first_sentence_chars, 20);
+  assert.equal(s.noteChunkFinal(c.chunk, 2200), null); // once
+  assert.equal(s.censor("barge_in", 2300), null); // already done
+});
+
+test("first-sentence stamp: multi-sentence chunk is upper bound only", () => {
+  const s = new FirstSentenceStamp(0);
+  const c = s.noteChunkSent("One is done. Two follows here.", 200);
+  assert.equal(c.boundary, "upper");
+  const f = s.noteChunkFinal(c.chunk, 900);
+  assert.equal(f.first_sentence_ms, null); // kept out of median/p90
+  assert.equal(f.first_sentence_upper_ms, 900);
+  assert.equal(f.first_sentence_text_ms, 200);
+  assert.equal(f.first_sentence_chars, 12);
+});
+
+test("first-sentence stamp: partial chunk then exact remainder", () => {
+  const s = new FirstSentenceStamp(0);
+  const c1 = s.noteChunkSent("Hello brave new", 100);
+  assert.equal(c1.boundary, "pending");
+  assert.equal(s.noteChunkFinal(c1.chunk, 500), null); // not boundary
+  const c2 = s.noteChunkSent("world of ours.", 600);
+  assert.equal(c2.boundary, "exact");
+  const f = s.noteChunkFinal(c2.chunk, 1200);
+  assert.equal(f.first_sentence_ms, 1200);
+  assert.equal(f.first_sentence_text_ms, 600);
+  assert.equal(f.chunks, 2);
+});
+
+test("first-sentence stamp: partial then overshoot is upper", () => {
+  const s = new FirstSentenceStamp(0);
+  s.noteChunkSent("Hello brave new", 100);
+  const c2 = s.noteChunkSent("world. And then more", 600);
+  assert.equal(c2.boundary, "upper");
+  const f = s.noteChunkFinal(c2.chunk, 1500);
+  assert.equal(f.first_sentence_ms, null);
+  assert.equal(f.first_sentence_upper_ms, 1500);
+});
+
+test("first-sentence stamp: censor keeps denominator, no fake ms", () => {
+  const s = new FirstSentenceStamp(1000);
+  s.noteFirstAudio(1300);
+  s.noteChunkSent("Interrupted mid", 1200);
+  const f = s.censor("barge_in", 1600);
+  assert.equal(f.status, "censored");
+  assert.equal(f.reason, "barge_in");
+  assert.equal(f.first_sentence_ms, null);
+  assert.equal(f.ttfa_ms, 300);
+  assert.equal(f.elapsed_ms, 600);
+  assert.equal(s.noteChunkSent("late.", 1700).chunk, -1);
+});
+
+// ---- T3 silence nudge, StreamCall (block2) ----
+function nudgeCall() {
+  const { call, ctx, alarms } = fakeStreamCall();
+  call.session = call._fresh();
+  call.session.startedAt = Date.now();
+  call.callSid = "CA-nudge";
+  const spoken = [];
+  call._speak = async (t, inTurn, opts) => {
+    spoken.push({ t, inTurn, opts }); return true;
+  };
+  return { call, ctx, alarms, spoken };
+}
+
+test("silence nudge: fires exactly once at 15s, logs stream path", async () => {
+  const { call, ctx, alarms, spoken } = nudgeCall();
+  const t0 = Date.now();
+  await call._armSilenceNudge(t0);
+  assert.equal(call.session.nudgeDueAt, t0 + 15000);
+  assert.equal(alarms.at(-1), t0 + 15000); // DO alarm is the timer
+  const logs = [];
+  const realLog = console.log;
+  console.log = (s) => logs.push(s);
+  try {
+    await call.alarm(t0 + 14999);          // not yet due
+    await Promise.all(ctx.pending);
+    assert.equal(spoken.length, 0);
+    await call.alarm(t0 + 15000);          // due: nudge
+    await Promise.all(ctx.pending);
+    assert.equal(spoken.length, 1);
+    assert.match(spoken[0].t, /Still there/);
+    assert.equal(spoken[0].opts.armSilenceNudge, false); // no re-arm
+    await call.alarm(t0 + 60000);          // same period: never twice
+    await Promise.all(ctx.pending);
+    assert.equal(spoken.length, 1);
+  } finally { console.log = realLog; }
+  const rows = logs.map((s) => JSON.parse(s))
+    .filter((r) => r.event === "silence_nudge");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].path, "stream");
+  assert.equal(rows[0].call_sid, "CA-nudge");
+});
+
+test("silence nudge: caller speech resets; next period nudges again", async () => {
+  const { call, ctx, spoken } = nudgeCall();
+  const t0 = Date.now();
+  await call._armSilenceNudge(t0);
+  // Genuine caller speech (interim transcript) cancels the period.
+  await call._onTranscript(JSON.stringify({ type: "Results",
+    is_final: false, speech_final: false,
+    channel: { alternatives: [{ transcript: "hello ember" }] } }));
+  assert.equal(call.session.nudgeDueAt, null);
+  await call.alarm(t0 + 30000);
+  await Promise.all(ctx.pending);
+  assert.equal(spoken.length, 0);
+  // Agent replies (re-arm), caller silent: new period nudges once.
+  await call._armSilenceNudge(t0 + 30000);
+  await call.alarm(t0 + 45000);
+  await Promise.all(ctx.pending);
+  assert.equal(spoken.length, 1);
+  // Caller speaks after the nudge: period resets for the next reply.
+  await call._onTranscript(JSON.stringify({ type: "Results",
+    is_final: false, speech_final: false,
+    channel: { alternatives: [{ transcript: "I am here" }] } }));
+  assert.equal(call.session.nudgeSent, false);
+  await call._armSilenceNudge(t0 + 50000);
+  await call.alarm(t0 + 65000);
+  await Promise.all(ctx.pending);
+  assert.equal(spoken.length, 2);
+});
+
+test("silence nudge: never while speaking/processing/generating", async () => {
+  const { call, ctx, spoken } = nudgeCall();
+  const t0 = Date.now();
+  await call._armSilenceNudge(t0);
+  for (const block of ["playing", "generating", "processing", "speaking"]) {
+    call[block] = block === "playing" || block === "generating" ? true : 1;
+    await call.alarm(call.session.nudgeDueAt);
+    await Promise.all(ctx.pending);
+    assert.equal(spoken.length, 0, `blocked by ${block}`);
+    assert.ok(call.session.nudgeDueAt > t0 + 15000, "deferred");
+    call[block] = block === "playing" || block === "generating" ? false : 0;
+  }
+  await call.alarm(call.session.nudgeDueAt); // unblocked: fires
+  await Promise.all(ctx.pending);
+  assert.equal(spoken.length, 1);
+});
+
+test("silence nudge: _speak arms after greeting, not after nudge/failure", async () => {
+  const { call } = fakeStreamCall();
+  call.session = call._fresh();
+  call.session.startedAt = Date.now();
+  call._speakInner = async () => true;
+  const before = Date.now();
+  await call._speak("Hey, it's Ember.", false); // greeting arms
+  assert.ok(call.session.nudgeDueAt >= before + 15000);
+  assert.ok(call.session.nudgeDueAt <= Date.now() + 15000);
+  call.session.nudgeDueAt = null; call.session.nudgeSent = true;
+  await call._speak("Still there?", false, { armSilenceNudge: false });
+  assert.equal(call.session.nudgeDueAt, null); // nudge never re-arms
+  call._speakInner = async () => false;        // no audio: no arm
+  await call._speak("Hello.", false);
+  assert.equal(call.session.nudgeDueAt, null);
+  // Partial audio then failure still counts as agent speech.
+  call._speakInner = async () => { call.speakAudioChunks += 1; return false; };
+  await call._speak("Hello again.", false);
+  assert.ok(call.session.nudgeDueAt > Date.now());
+});
+
+// ---- Workers AI overflow, dark (block2) ----
+function groq400Fetch(calls) {
+  return async () => {
+    calls.push(1);
+    return { ok: false, status: 400,
+             headers: { get: () => null }, body: null };
+  };
+}
+
+test("overflow: flag off by default, judged path unchanged", async () => {
+  assert.equal(WORKERS_AI_OVERFLOW_ENABLED, false);
+  const calls = [];
+  let aiCalled = false;
+  const env = { AI: { run: async () => { aiCalled = true; } } };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = groq400Fetch(calls);
+  try {
+    await assert.rejects(async () => {
+      for await (const _t of groqStream("k", [], null, null, env)) {}
+    }, /Groq request failed/);
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(aiCalled, false); // dark: AI binding never touched
+  assert.equal(calls.length, 3); // primary x2 + fallback, as before
+});
+
+test("overflow: enabled rung rescues after Groq exhaustion", async () => {
+  const calls = [];
+  const env = { AI: { run: async () => new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(
+        'data: {"choices":[{"delta":{"reasoning":"think"}}]}\n' +
+        'data: {"choices":[{"delta":{"content":"Still here \u{1F334} friend."}}]}\n' +
+        "data: [DONE]\n"));
+      c.close();
+    } }) } };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = groq400Fetch(calls);
+  const logs = [];
+  const realLog = console.log;
+  console.log = (s) => logs.push(s);
+  try {
+    let out = "";
+    for await (const t of groqStream("k", [], null, null, env, true)) {
+      out += t;
+    }
+    assert.equal(out, "Still here  friend."); // emoji stripped, no reasoning
+  } finally { globalThis.fetch = realFetch; console.log = realLog; }
+  assert.ok(logs.some((s) =>
+    JSON.parse(s).event === "brain_overflow_workers_ai"));
+});
+
+test("overflow: AI failure falls through to GroqError", async () => {
+  const calls = [];
+  const env = { AI: { run: async () => { throw new Error("ai down"); } } };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = groq400Fetch(calls);
+  try {
+    await assert.rejects(async () => {
+      for await (const _t of groqStream("k", [], null, null, env, true)) {}
+    }, /Groq request failed/);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("overflow: streamWorkersAI model/params + split-chunk SSE", async () => {
+  let seen = null;
+  const env = { AI: { run: async (model, params) => {
+    seen = { model, params };
+    const enc = new TextEncoder();
+    return new ReadableStream({ start(c) {
+      c.enqueue(enc.encode('data: {"choices":[{"delta":{"con'));
+      c.enqueue(enc.encode('tent":"Hel"}}]}\n' +
+        'data: {"choices":[{"delta":{"content":"lo."}}]}\n' +
+        "data: [DONE]\n"));
+      c.close();
+    } });
+  } } };
+  let out = "";
+  for await (const t of streamWorkersAI(env, [{ role: "user",
+      content: "hi" }], null)) out += t;
+  assert.equal(out, "Hello.");
+  assert.equal(seen.model, "@cf/openai/gpt-oss-120b");
+  assert.equal(seen.params.stream, true);
+  assert.equal(seen.params.max_tokens, 300);
+  assert.equal(seen.params.reasoning_effort, "low");
+});
+
+test("stripped one-time tokens fail closed even before expiry", () => {
+  // Token literals stripped at source (block2); empty never authorizes.
+  assert.equal(enrollAuthorized("anything", 0, Number.MAX_SAFE_INTEGER),
+    false);
+  assert.equal(enrollAuthorized("", 0, Number.MAX_SAFE_INTEGER), false);
+  assert.equal(setupAuthorized("anything", 0), false);
+  assert.equal(setupAuthorized("", 0), false);
 });

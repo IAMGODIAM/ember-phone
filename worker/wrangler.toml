@@ -8,7 +8,7 @@ compatibility_date = "2026-12-01"
 
 [[kv_namespaces]]
 binding = "EMBER_SECRETS"
-id = "<your-kv-namespace-id>" # redacted in public copy
+id = "REPLACE_WITH_KV_NAMESPACE_ID" # stripped at source block2; deploy.py preserves live binding from settings
 
 [[durable_objects.bindings]]
 name = "RELAY_CALL"
@@ -17,6 +17,11 @@ class_name = "RelayCall"
 [[durable_objects.bindings]]
 name = "STREAM_CALL"
 class_name = "StreamCall"
+
+# Workers AI overflow brain (dark: WORKERS_AI_OVERFLOW_ENABLED=false
+# in worker.js). Binding present so flip = flag + redeploy only.
+[ai]
+binding = "AI"
 
 [[migrations]]
 tag = "v1"
