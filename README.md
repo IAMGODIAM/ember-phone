@@ -27,8 +27,13 @@ contract the Worker ports. Two Twilio lanes:
 - **Brain:** Groq, `qwen/qwen3.8-27b` primary with `openai/gpt-oss-120b`
   fallback (brain flip 2026-12-17, measured on Worker egress). The persona
   and dialogue logic are ours; the model is an open-weight model served by
-  Groq. First-token median 86 ms (N=5, probe). Live-call time-to-first-audio
-  p50/p95 is NOT MEASURED yet — no latency claim beyond the probe.
+  Groq. Latency, stated plainly: an early probe measured an 86 ms median
+  first token on a one-token prompt (N=5, Worker egress, 2026-12-17); the
+  full persona prompt ran 151–269 ms first-token in the same probe. That
+  86 ms figure is not a headline claim. A persona-path re-measure at N≥30
+  is NOT MEASURED yet (attempted 2026-12-24, blocked by the Groq daily
+  request cap), and live-call time-to-first-audio p50/p95 is NOT MEASURED
+  yet either.
 - **The beat + callback:** Ember is tending two seedlings on her imagined
   Miami windowsill — a mango and a key lime — and only one fits the good
   light in her one clay pot. Code owns the state machine (name, stage,
